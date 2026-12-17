@@ -190,6 +190,10 @@ class StationServer:
         self.rec_dir, self.rec_dirs = None, set()  # the folder the operator chose (else --record-dir); folders written
         self.busy = asyncio.Lock()
         self.physics = physics
+        self.policy_gate = None
+        self.policy_token = None
+        self.publish_capture = None
+        self.publish_error = None
         self.display_pool, self.display_busy = ThreadPoolExecutor(1, thread_name_prefix="display"), False
         self.view_pool = ThreadPoolExecutor(1, thread_name_prefix="view")  # the 3D view's frames (render)
         self.preview_pool = ThreadPoolExecutor(1, thread_name_prefix="task-preview", initializer=_pin, initargs=("CAMERA",))  # task list shots
@@ -230,6 +234,11 @@ class StationServer:
                 **{k: v for k, v in self._preview().items() if k in ("q", "images")}}  # fmt: skip
 
     async def handle(self, ws):
+        if self.policy_token is not None:
+            authorization = ws.request.headers.get("Authorization", "")
+            if self.busy.locked() or not secrets.compare_digest(authorization, f"Bearer {self.policy_token}"):
+                await ws.close(1008, "station is owned by Mixed Autonomy")
+                return
         # The newest tab drives the station: a reload (or a second tab) takes it over instead of waiting for the old
         # socket to time out. The old tab is told why and does not reconnect.
         old = getattr(self, "driver", None)
@@ -261,6 +270,7 @@ class StationServer:
                     await asyncio.sleep(0.05)
 
             pusher, tasks = asyncio.create_task(sender()), set()
+            executions = set()
             if hasattr(self.adapter, "fault_state"):
                 tasks.add(asyncio.create_task(faults()))
             try:
@@ -270,6 +280,9 @@ class StationServer:
                     tasks.add(asyncio.create_task(self._viewer(ws, loop, flow)))
                 async for raw in ws:
                     m = msgpack.unpackb(raw)
+                    if self.policy_gate is not None and m.get("type") not in ("capture", "execute"):
+                        await ws.send(msgpack.packb({"type": "reply", "id": m.get("id"), "error": "Mixed Autonomy station mode"}))
+                        continue
                     if m.get("type") == "view":  # the page's camera / size / frame credits: no reply
                         try:
                             if "grant" in m:  # the page drew a frame: one more may be in flight
@@ -293,9 +306,17 @@ class StationServer:
                         tasks.difference_update([t for t in tasks if t.done()])
                         continue
                     if m.get("type") == "execute" and hasattr(self.adapter, "submit"):
+                        if self.policy_gate is not None and any(not task.done() for task in executions):
+                            reply = {"type": "reply", "id": m.get("id"), "error": "action chunk already in flight"}
+                            await ws.send(msgpack.packb(reply))
+                            continue
                         # FOH lookahead: chunk k+1 is planned and queued while chunk k plays, so the
                         # successor joins at the boundary; its reply goes out when it finishes.
-                        tasks.add(asyncio.create_task(self._execute_streamed(ws, m, loop, latest, wake)))
+                        task = asyncio.create_task(self._execute_streamed(ws, m, loop, latest, wake))
+                        tasks.add(task)
+                        if self.policy_gate is not None:
+                            executions.add(task)
+                            task.add_done_callback(executions.discard)
                         tasks.difference_update([t for t in tasks if t.done()])
                         continue
                     try:
@@ -306,6 +327,8 @@ class StationServer:
             except websockets.ConnectionClosed:
                 pass
             finally:
+                if self.policy_gate is not None:
+                    self.policy_gate.clear()
                 pusher.cancel()
                 for t in tasks:
                     t.cancel()
@@ -421,7 +444,13 @@ class StationServer:
                 raise ValueError("playback speed must be between 0.25 and 1.0")
             t0 = time.monotonic()
             actions = _from_nd(m["actions"])
-            job = await self._run(a.submit, actions, speed, m.get("pipeline") is not None)
+            extra = {}
+            if self.policy_gate is not None:
+                generation = m.get("policy_generation")
+                if m.get("pipeline") is not None or not self.policy_gate.allows(generation):
+                    raise ValueError("inactive policy generation or pipelined execution")
+                extra["policy_guard"] = lambda: self.policy_gate.allows(generation)
+            job = await self._run(a.submit, actions, speed, m.get("pipeline") is not None, **extra)
             if self.rec is not None:
                 self.rec.chunk(m, actions, job)
             timing = dict(getattr(a, "timing", None) or {})
@@ -501,14 +530,27 @@ class StationServer:
         return on_tick
 
     async def _capture(self, quality: int, display: bool = False, mid=None) -> dict:
-        return self._capture_now(await self._run(self.adapter.capture), quality, display, mid)
+        cap = await self._run(self.adapter.capture)
+        if self.publish_capture is not None:
+            try:
+                self.publish_capture(cap)  # reuse the policy snapshot; outside the physics/control thread
+                self.publish_error = None
+            except Exception as exc:  # observability loss must not reject an otherwise valid policy capture
+                why = f"{type(exc).__name__}: {exc}"[:300]
+                if why != self.publish_error:
+                    print(f"[station] Mixed Autonomy publication: {why}", flush=True)
+                self.publish_error = why
+        return self._capture_now(cap, quality, display, mid)
 
     def _capture_now(self, cap: dict, quality: int, display: bool = False, mid=None) -> dict:
         """display: also preview-size JPEGs (~1/4 the bytes), what the page shows; the model gets ``images``."""
         rec = self.rec
+        now = time.monotonic()
+        captured_at = time.time_ns() - int((now - (cap.get("t_copy") or now)) * 1e9)
         return {**({} if rec is None else {"capture_seq": rec.observation(cap, mid, quality)}), "images": [_policy_image(im, quality) for im in cap["images"]], "shapes": [list(im.shape) for im in cap["images"]],
                 "state": _nd(np.asarray(cap["state"], np.float32)), "q": _nd(np.asarray(cap["q"], np.float32)),
                 "metrics": _clean(cap.get("metrics")), "prompt": cap.get("prompt"),
+                "capture_time_ns": captured_at,
                 **({"display": [_jpeg(im, JPEG_QUALITY, self.preview_scale) for im in cap["images"]]} if display else {})}  # fmt: skip
 
     async def _phased(self, loop, fn) -> dict:
@@ -772,11 +814,76 @@ async def main_async(args):
             await asyncio.get_running_loop().run_in_executor(server.view_pool, server._view_jpeg, None)
         if hasattr(adapter, "settle"):  # real station: the warm-up above stalled its threads; ready = every device healthy again
             await asyncio.get_running_loop().run_in_executor(None, adapter.settle)
+        if args.ma_model:
+            await run_mixed_autonomy(server, args)
+            return
         async with websockets.serve(server.handle, args.host, args.port, max_size=None, compression=None, ping_timeout=120):
             print(f"STATION_READY ws://{args.host}:{args.port} adapter={args.adapter} name={adapter.name}", flush=True)
             await asyncio.Future()
     finally:  # Ctrl-C / SIGTERM: a real station disables its motors here
         physics.submit(adapter.close).result()
+
+
+async def run_mixed_autonomy(server: StationServer, args) -> None:
+    import json
+    from contextlib import ExitStack
+
+    from mixed_autonomy import CommandConsumer, JointState, MediaProducer, StatePublisher
+
+    from ora.playground.ma_bridge import OraPolicyBridge, PolicyGate, endpoint_config
+
+    description = await server._run(server.adapter.describe)
+    config = endpoint_config(
+        args.ma_robot, args.ma_shm,
+        [{"key": key, "shape": shape} for key, shape in zip(CAMERA_KEYS, description["shapes"], strict=True)],
+        tuple(server.adapter.policy_joint_names), trace=not args.ma_no_trace,
+    )
+    server.policy_gate = PolicyGate()
+    server.policy_token = secrets.token_urlsafe(32)
+    with ExitStack() as roles:
+        consumer = roles.enter_context(CommandConsumer(config))
+        state = roles.enter_context(StatePublisher(config))
+        media = roles.enter_context(MediaProducer(config))
+
+        def publish(cap):
+            stamp = int(cap.get("t_copy", time.monotonic()) * 1e9)
+            joints = JointState("arm_joints", position=tuple(map(float, cap["q"])))
+            outcomes = [("state", state.try_publish_state(timestamp_ns=stamp, values=(joints,)))]
+            outcomes.extend(
+                (name, camera.try_publish(np.ascontiguousarray(image), timestamp_ns=stamp))
+                for (name, camera), image in zip(media.cameras.items(), cap["images"], strict=True)
+            )
+            failed = [
+                f"{name}={outcome.status.name.lower()}:{outcome.reason.value}"
+                for name, outcome in outcomes
+                if not outcome.ok
+            ]
+            if failed:
+                raise RuntimeError(", ".join(failed))
+
+        server.publish_capture = publish
+        # The private, authenticated station socket shares the bridge process and accepts no legacy drivers.
+        async with websockets.serve(
+            server.handle,
+            "127.0.0.1",
+            0,
+            max_size=16 * 1024 * 1024,
+            compression=None,
+        ) as local:
+            port = local.sockets[0].getsockname()[1]
+            headers = json.loads(args.ma_model_headers.read_text()) if args.ma_model_headers else None
+            bridge = OraPolicyBridge(consumer, server.policy_gate, trace=not args.ma_no_trace)
+            await bridge.run(
+                args.ma_model,
+                f"ws://127.0.0.1:{port}",
+                server.policy_token,
+                args.ma_ora_robot_id,
+                headers,
+                on_ready=lambda: print(
+                    f"ORA_MA_READY robot={args.ma_robot} model={args.ma_model} adapter={args.adapter}",
+                    flush=True,
+                ),
+            )
 
 
 def main():
@@ -800,9 +907,20 @@ def main():
     p.add_argument("--preset", default=None, help="playground preset (presets.py; abc_da: abc-sim)")
     p.add_argument("--sim-clock", default=None, help="sim station clock: lockstep or realtime (default: the preset's)")
     p.add_argument("--record-dir", default=None, help="the UI's episode MCAPs (record button) are written here first")
+    p.add_argument("--ma-model", help="Ora model WebSocket URL; enables Mixed Autonomy station ownership")
+    p.add_argument("--ma-robot", default="ora", help="Mixed Autonomy robot and SDK endpoint name")
+    p.add_argument("--ma-ora-robot-id", default="yam-hardware", help="robot_id sent to the Ora model session")
+    p.add_argument("--ma-shm", type=Path, help="explicit SDK control mapping path")
+    p.add_argument("--ma-model-headers", type=Path, help="optional JSON model WebSocket headers")
+    p.add_argument("--ma-no-trace", action="store_true", help="disable live policy traces")
+    args = p.parse_args()
+    if args.ma_model and args.adapter not in ("abc", "abc_da"):
+        p.error("Mixed Autonomy requires a station adapter with a playback generation gate (ABC simulator)")
+    if args.ma_model:
+        args.view, args.view_port = False, None
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # systemd stop = Ctrl-C
     try:
-        asyncio.run(main_async(p.parse_args()))
+        asyncio.run(main_async(args))
     except KeyboardInterrupt:
         pass
 

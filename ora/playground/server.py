@@ -453,6 +453,9 @@ class Pilot:
         self.on, self.speed, self.quality = False, 1.0, 85
         self.model = self.station = self.browser_model = None
         self.frames, self.ref = {}, 0  # frame_ref -> (images, state), the last 16 captures
+        self.capture_times = {}
+        self.policy_generation = None  # only set by the lease-backed headless owner
+        self.managed = False
         self.tmpl, self.seq, self.wait, self.turn, self.anchor, self.n, self.cur = None, -1, None, None, None, 0, None
         self.decode = {}  # the browser's current sampling: overrides the template from the next piloted observation on
         self.t, self.prof = {}, []  # pod-local timestamps of the current step / finished steps
@@ -585,13 +588,13 @@ class Pilot:
             self.t = {"obs": time.monotonic()}
         return _pack(m)
 
-    async def _capture(self, quality: int):
+    async def _capture(self, quality: int, *, display: bool = True):
         """A station capture for an observation the browser sent as images_ref "live": (images, state, ref) or None."""
         self.n += 1
         mid, fut = f"live-{self.n}", asyncio.get_running_loop().create_future()
         self.pending[mid] = fut
         try:
-            if not await self._send(self.station, {"type": "capture", "id": mid, "quality": quality, "display": True}):
+            if not await self._send(self.station, {"type": "capture", "id": mid, "quality": quality, "display": display}):
                 return None
             return await asyncio.wait_for(fut, 15)
         except (asyncio.TimeoutError, RuntimeError):
@@ -599,9 +602,16 @@ class Pilot:
         finally:
             self.pending.pop(mid, None)
 
-    async def _observe(self, images, state, ref):
+    def _observation(self, images, state, ref, *, manual):
         self.seq += 1
-        obs = {**self.tmpl, **self.decode, "observation_seq": self.seq, "capture_time_ns": time.time_ns(), "images": images, "state": state, "manual": False}
+        return {**self.tmpl, **self.decode, "observation_seq": self.seq,
+                "capture_time_ns": self.capture_times.get(ref) or time.time_ns(),
+                "images": images, "state": state, "manual": manual}
+
+    async def _observe(self, images, state, ref):
+        if not self.on:
+            return
+        obs = self._observation(images, state, ref, manual=False)
         self.wait, self.turn, self.anchor, self.cur = self.seq, None, state, (images, state, ref)
         self.t = {"obs": time.monotonic()}
         if not await self._send(self.model, obs):
@@ -611,19 +621,20 @@ class Pilot:
         await self._send(self.browser_model, {"type": "pilot_observation", "observation_seq": self.seq, "frame_ref": ref,
                                               "sampling": {k: obs[k] for k in DECODE if k in obs}})  # what the model got
 
-    async def _relay(self, images, state, ref, text):
-        """The simulator advanced the task prompt: a user chat grounded on this capture (manual, as the reference's);
-        its text_done (model_down) re-enables auto-advance and acts on the same frame, like a reasoning turn."""
-        self.seq += 1
-        obs = {**self.tmpl, **self.decode, "observation_seq": self.seq, "capture_time_ns": time.time_ns(), "images": images, "state": state, "manual": True}
+    async def _relay(self, images, state, ref, text, *, label="task_prompt") -> bool:
+        """Submit grounded chat; its reply can resume with this same observation."""
+        obs = self._observation(images, state, ref, manual=True)
         self.wait, self.turn, self.anchor, self.cur, self.relaying = self.seq, None, state, (images, state, ref), True
         self.t = {"obs": time.monotonic()}
         head = {k: self.tmpl[k] for k in ("protocol_version", "session_id") if k in self.tmpl}
         if not await self._send(self.model, {**head, "type": "user_chat", "text": text, "observation": obs}):
-            return self.stop()
+            self.stop()
+            return False
         if self.recording:
             await self._rec({"type": "user_chat", "text": text, "observation_seq": self.seq, "frame_ref": ref, "capture_seq": self.cseq.get(ref)})
-        await self._send(self.browser_model, {"type": "task_prompt", "text": text, "observation_seq": self.seq, "frame_ref": ref})
+        if self.browser_model is not None:
+            await self._send(self.browser_model, {"type": label, "text": text, "observation_seq": self.seq, "frame_ref": ref})
+        return True
 
     @property
     def pipelined(self) -> bool:
@@ -685,6 +696,9 @@ class Pilot:
             if isinstance(m, dict) and m.get("type") == "error" and CONTEXT_LIMIT.search(str(m.get("message", ""))):
                 if self.recording:
                     await self._rec(dict(m))
+                if self.managed:
+                    self.stop()  # a model limit cannot trigger Home in Mixed Autonomy mode
+                    return frame
                 return await self._context_limit(m)
         if self.recording and isinstance(frame, bytes) and len(frame) < 1 << 20:
             m = _unpack(frame)
@@ -722,11 +736,15 @@ class Pilot:
             ex = {"type": "execute", "id": f"pilot-{self.n}", "actions": m["actions"], "speed": self.speed, "display": True,
                   "turn_id": m.get("turn_id"), "observation_seq": m.get("observation_seq"),
                   **({"pipeline": self.quality} if self.pipelined else {"capture": self.quality})}  # fmt: skip
+            if self.managed:
+                ex["policy_generation"] = self.policy_generation
+                ex["display"] = False
             if self.anchor is not None:
                 ex["anchor"] = self.anchor
             self.wait = self.turn = None
             self.inflight = ex["id"]
             if not await self._send(self.station, ex):
+                self.inflight = None
                 self.stop()
                 await self._send(self.browser_model, {"type": "pilot_stopped", "reason": "station disconnected"})
                 return frame
@@ -780,6 +798,8 @@ class Pilot:
             self.ref += 1
             self.frames[self.ref] = (m["images"], m["state"])
             self.frames.pop(self.ref - 16, None)
+            self.capture_times[self.ref] = m.get("capture_time_ns")
+            self.capture_times.pop(self.ref - 16, None)
             if "capture_seq" in m:  # recording: which station capture this frame is
                 self.cseq[self.ref] = m["capture_seq"]
                 self.cseq.pop(self.ref - 16, None)
@@ -813,7 +833,7 @@ class Pilot:
             self.last_cap = now
             if self.on:
                 new = m.get("prompt")
-                if new and new != self.task_prompt:
+                if new and new != self.task_prompt and not self.managed:
                     self.task_prompt = new
                     await self._relay(full, m["state"], m["frame_ref"], new)
                 else:

@@ -65,6 +65,30 @@ The UI listens on `127.0.0.1:8770` only. Forward it from your computer with `ssh
 
 The [playground quickstart](docs/playground-quickstart.md) lists hardware requirements and walks through cloning Ora, starting a station and using the UI. For several GPUs, multiple stations or public hosting, follow the [simulation playground guide](docs/launch-sim-playground.md).
 
+### Use Mixed Autonomy text steering
+
+With the ABC simulator environment prepared, install the matching Mixed Autonomy
+Python SDK into `envs/abc-sim/.venv`, then start the station-owned policy bridge:
+
+```bash
+envs/abc-sim/.venv/bin/python -m ora.playground.station_server \
+  --adapter abc_da \
+  --ma-model ws://127.0.0.1:18371 \
+  --ma-robot ora \
+  --ma-shm /tmp/ora-ma.shm
+```
+
+`--ma-robot` names the Mixed Autonomy endpoint. The Ora model session keeps the
+playground-compatible `robot_id=yam-hardware` by default; override it separately
+with `--ma-ora-robot-id` when required. Start the Mixed Autonomy sidecar on the
+same mapping and use the lease-gated composer in the Mixed Autonomy web app.
+The station prints `ORA_MA_READY` after the private station and model session
+complete their handshake. Protocol v9/shared-memory schema v8 require a freshly
+created mapping. This mode
+does not expose a legacy Ora station driver and is not enabled for real-robot
+adapters. The model server needs no Mixed Autonomy dependency. See Mixed
+Autonomy's `docs/ora-steering.md` for deployment and safety behavior.
+
 ### Use the real-robot playground
 
 The same UI runs a real bimanual YAM station. On the GPU host, start the model with the real cameras' shapes.

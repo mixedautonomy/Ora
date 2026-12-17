@@ -73,6 +73,7 @@ class Job:
 
 
 class DaAbcStation:
+    policy_joint_names = tuple(JOINTS)
     rec_tap = None  # recording: TickRing.push, one row per physics tick (station_server sets / clears it)
     sim_tap = None  # recording: SimStateLog.tap(data), the full sim state at 30 Hz (station_server sets / clears it)
     on_phase = None  # a reset's progress: the phase key, to the driver tab (station_server sets / clears it)
@@ -482,6 +483,12 @@ class DaAbcStation:
         e = self.engine
         while self.pending and not e.nq:
             job = self.pending.popleft()
+            if getattr(job, "policy_guard", None) is not None and not job.policy_guard():
+                self.tail = self.prev = None
+                if not job.started.done():
+                    job.started.set_result(None)
+                job.done.set_result({"skipped": "inactive policy generation"})
+                continue
             ready = max(job.prepared_at, now) if self.rt else min(job.prepared_at, e.last_time)  # lockstep: on time
             e.enqueue(job.identity, job.knots, ready, stationary_arms=np.asarray(job.stationary, bool))
             self.jobs[job.identity] = job
@@ -503,9 +510,11 @@ class DaAbcStation:
         idle = e.active_identity is None and not e.nq and not self.pending
         self.idle_since = (self.idle_since or now) if idle else None
 
-    def submit(self, actions, speed: float = 1.0, lookahead: bool = True) -> Job:
+    def submit(self, actions, speed: float = 1.0, lookahead: bool = True, *, policy_guard=None) -> Job:
         """``lookahead``: a successor is planned while this chunk plays (pipelined), so lockstep waits for it at the
         chunk's last interval; False (sequential: the next observation follows this chunk) plays it to completion."""
+        if policy_guard is not None and (lookahead or not policy_guard()):
+            raise ValueError("stale or pipelined policy generation")
         actions = np.asarray(actions, np.float64).reshape(-1, 20)
         if self.anchor20 is None:  # planned before a home / reset: stale, never executed
             job = Job(0.0, None, None, skipped=True)
@@ -536,6 +545,7 @@ class DaAbcStation:
             self.last_identity = identity
             job = Job(identity, np.asarray(knots, np.float64), stationary)
             job.lookahead = bool(lookahead)
+            job.policy_guard = policy_guard
             if not self.rt:
                 job.prepared_at = self.clock
             self.tail, self.prev = job.knots[-1].copy(), job.knots[-2].copy()
