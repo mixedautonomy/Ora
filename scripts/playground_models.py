@@ -18,12 +18,12 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 
 RELEASE = {
-    "policy": ("Amazon-FAR/Ora-BF16", "0404873d4c50c5784e58eefa00f7404ef1327ede"),
-    "policy-fp8": ("Amazon-FAR/Ora-FP8", "b3d1b2342126510d9a3092fcfd36ddba076657a0"),
-    "policy-nvfp4": ("Amazon-FAR/Ora-NVFP4", "2b2e3f359d4da1245b486caa65a4469ea95b987a"),
-    "dflash2": ("Amazon-FAR/Ora-DFlash2-BF16", "c6093237dc28a9eba33b3731d270683caa3272bf"),
-    "dflash2-fp8": ("Amazon-FAR/Ora-DFlash2-FP8", "71eee99d708c03499b4411cee4b014279a484f5e"),
-    "dflash2-nvfp4": ("Amazon-FAR/Ora-DFlash2-NVFP4", "b7c1272e7ac5a827d26fe4ad2cdf52bdefe8b095"),
+    "policy": ("Amazon-FAR/Ora-BF16", "47fe8c7ae065c230826e5fc670aeaa1473570c85"),
+    "policy-fp8": ("Amazon-FAR/Ora-FP8", "4403a84a8c217e49a11d762a98a3b670bbed67d3"),
+    "policy-nvfp4": ("Amazon-FAR/Ora-NVFP4", "771a27ee5c7b2696b4e2ff7262b7ef0a426ad9c9"),
+    "dflash2": ("Amazon-FAR/Ora-DFlash2-BF16", "e60514eb0f0268c4fb45c8028d4f3fe5b4c105eb"),
+    "dflash2-fp8": ("Amazon-FAR/Ora-DFlash2-FP8", "b6c495f8325fdd2efa28d828722a426873a871bb"),
+    "dflash2-nvfp4": ("Amazon-FAR/Ora-DFlash2-NVFP4", "cd9cf76b07dc18ee845265a8a91896964e85a3ff"),
 }
 LEGACY_TEMPLATE = "one_model/models/qwen3_5/chat_templates/qwen3_5.jinja"
 POLICY_FILES = (
